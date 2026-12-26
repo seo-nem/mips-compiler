@@ -69,12 +69,24 @@ class CodeGenerator:
         self.scalars: List[str] = []
         self.arrays: Dict[str, int] = {}
         self._labels = 0
+        self.current_func: str | None = None
 
     # ------------------------------------------------------------ entry point
     def generate(self, program: Program) -> List[str]:
         dc = _DeclCollector()
-        dc.visit(program)          # TODO(M5): function parameters/locals (use per-function prefixes)
+        # Main and each function have separate variable scopes (see semantic.py).
+        for stmt in program.body:
+            dc.visit(stmt)
         self.scalars, self.arrays = dc.scalars, dc.arrays
+        function_storage = []
+        for fn in program.functions:
+            local = _DeclCollector()
+            for stmt in fn.body:
+                local.visit(stmt)
+            for name in dict.fromkeys(fn.params + local.scalars):
+                function_storage.append(f"{self.local_label(fn.name, name)}: .word 0")
+            for name, size in local.arrays.items():
+                function_storage.append(f"{self.local_label(fn.name, name)}: .space {size * 4}")
 
         self.label("main")
         for s in program.body:
@@ -87,6 +99,7 @@ class CodeGenerator:
         out = [".data"]
         out += [f"{mangle(n)}: .word 0" for n in self.scalars]
         out += [f"{mangle(n)}: .space {size * 4}" for n, size in self.arrays.items()]
+        out += function_storage
         out += [".text", ".globl main"] + self.text
         return out
 
@@ -109,6 +122,14 @@ class CodeGenerator:
     def release(self, r: str):
         self.free.append(r)
 
+    @staticmethod
+    def local_label(function: str, name: str) -> str:
+        # Different functions can have a parameter with the same name.
+        return f"local_{len(function)}_{function}_{name}"
+
+    def address(self, name: str) -> str:
+        return self.local_label(self.current_func, name) if self.current_func else mangle(name)
+
     # ------------------------------------------------------------ expressions
     def gen_expr(self, e: Node) -> str:
         """Emit code for e, return the temp register holding the value."""
@@ -118,7 +139,7 @@ class CodeGenerator:
             return r
         if isinstance(e, Var):
             r = self.alloc()
-            self.emit(f"lw {r}, {mangle(e.name)}")
+            self.emit(f"lw {r}, {self.address(e.name)}")
             return r
         if isinstance(e, ArrayAccess):
             idx = self.gen_expr(e.index)
@@ -126,7 +147,7 @@ class CodeGenerator:
             self.emit(f"sll {off}, {idx}, 2")
             self.release(idx)
             r = self.alloc()
-            self.emit(f"lw {r}, {mangle(e.name)}({off})")
+            self.emit(f"lw {r}, {self.address(e.name)}({off})")
             self.release(off)
             return r
         if isinstance(e, BinOp):
@@ -147,8 +168,37 @@ class CodeGenerator:
         if isinstance(e, Ternary):
             raise NotImplementedError("TODO(M4): ternary  (use gen_cond with an else-label)")
         if isinstance(e, Call):
-            raise NotImplementedError("TODO(M5): function call (args, jal, result in $v0)")
+            return self.gen_call(e)
         raise CompileError(f"cannot generate code for {type(e).__name__}", getattr(e, "line", 0))
+
+    def gen_call(self, call: Call) -> str:
+        if len(call.args) > 4:
+            raise CompileError("function calls support at most four arguments", call.line)
+        if self.current_func:
+            raise CompileError("only main may call functions", call.line)
+
+        # Evaluate every argument before filling $a0-$a3. A nested argument
+        # expression can itself call a function and overwrite these registers.
+        args = [self.gen_expr(arg) for arg in call.args]
+        for i, reg in enumerate(args):
+            self.emit(f"move $a{i}, {reg}")
+            self.release(reg)
+
+        # A call may overwrite any $t register. Save operands that a surrounding
+        # expression still needs; no recursive callee frames are required.
+        live = [r for r in self.TEMPS if r not in self.free]
+        if live:
+            self.emit(f"addiu $sp, $sp, {-4 * len(live)}")
+            for i, reg in enumerate(live):
+                self.emit(f"sw {reg}, {4 * i}($sp)")
+        self.emit(f"jal {FUNC_PREFIX}{call.name}")
+        if live:
+            for i, reg in enumerate(live):
+                self.emit(f"lw {reg}, {4 * i}($sp)")
+            self.emit(f"addiu $sp, $sp, {4 * len(live)}")
+        result = self.alloc()
+        self.emit(f"move {result}, $v0")
+        return result
 
     def gen_cond(self, c: Compare, false_label: str):
         """Fall through when the condition is TRUE, jump to false_label when FALSE."""
@@ -175,12 +225,12 @@ class CodeGenerator:
     def stmt_Assign(self, s: Assign):
         val = self.gen_expr(s.value)
         if isinstance(s.target, Var):
-            self.emit(f"sw {val}, {mangle(s.target.name)}")
+            self.emit(f"sw {val}, {self.address(s.target.name)}")
         else:
             idx = self.gen_expr(s.target.index)
             off = self.alloc()
             self.emit(f"sll {off}, {idx}, 2")
-            self.emit(f"sw {val}, {mangle(s.target.name)}({off})")
+            self.emit(f"sw {val}, {self.address(s.target.name)}({off})")
             self.release(idx)
             self.release(off)
         self.release(val)
@@ -205,10 +255,29 @@ class CodeGenerator:
         raise NotImplementedError("TODO(M4): for")
 
     def stmt_Return(self, s: Return):
-        raise NotImplementedError("TODO(M5): return (value -> $v0, jr $ra)")
+        if not self.current_func:
+            raise CompileError("return is only allowed inside a function", s.line)
+        reg = self.gen_expr(s.value)
+        self.emit(f"move $v0, {reg}")
+        self.release(reg)
+        self.emit("jr $ra")
 
     def stmt_ExprStmt(self, s: ExprStmt):
-        raise NotImplementedError("TODO(M5): call as statement")
+        reg = self.gen_expr(s.expr)
+        self.release(reg)  # caller deliberately ignores the result
 
     def func(self, fn):
-        raise NotImplementedError("TODO(M5): function definition (label f_<name>, params, jr $ra)")
+        if len(fn.params) > 4:
+            raise CompileError("functions support at most four parameters", fn.line)
+        self.current_func = fn.name
+        self.free = deque(self.TEMPS)
+        self.label(FUNC_PREFIX + fn.name)
+        for i, param in enumerate(fn.params):
+            # Keep parameters in memory just like ordinary variables.
+            self.emit(f"sw $a{i}, {self.address(param)}")
+        for stmt in fn.body:
+            self.stmt(stmt)
+        # A path that falls through returns zero; explicit returns use jr above.
+        self.emit("li $v0, 0")
+        self.emit("jr $ra")
+        self.current_func = None
