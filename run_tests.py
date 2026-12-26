@@ -21,6 +21,7 @@ MARS jar location: --mars, or env MARS_JAR, or ./Mars.jar.
 import argparse
 import csv
 import difflib
+import json
 import os
 import re
 import subprocess
@@ -32,33 +33,46 @@ sys.path.insert(0, str(ROOT))
 from mipsc.mips_ir import count_instructions_text  # noqa: E402
 from optimizations import discover  # noqa: E402
 
-# NOTE: first run on a real Mars.jar -- check the "instruction count" line format and adjust if needed.
-IC_RE = re.compile(r"instruction count\D{0,20}(\d+)", re.I)
-MARS_ERR_RE = re.compile(r"^Error in ", re.M)
+# MARS nc ic prints the count as the last non-empty line (often just an integer).
+IC_RE = re.compile(r"\s*(?:instruction count\s*:\s*)?(\d+)\s*", re.I)
+MARS_ERR_RE = re.compile(r"^\s*(?:Error\b|Exception terminated\b|Processing terminated due to errors\b)", re.M | re.I)
 
 
 def compile_to(src: Path, out: Path, flag: str):
-    cmd = [sys.executable, str(ROOT / "compiler.py"), str(src), "-o", str(out), "--opt", flag]
+    cmd = [sys.executable, str(ROOT / "compiler.py"), str(src), "-o", str(out), "--opt", flag, "--stats"]
     p = subprocess.run(cmd, capture_output=True, text=True)
-    return p.returncode, p.stderr.strip()
+    # Record each pass's own counters as well as the shared instruction counts.
+    stats = {}
+    if p.returncode == 0 and p.stderr.strip():
+        try:
+            stats = json.loads(p.stderr)
+        except json.JSONDecodeError:
+            pass
+    return p.returncode, p.stderr.strip(), stats
 
 
 def run_mars(jar: str, asm: Path, timeout: int):
     """-> (ok, program_output, executed_instruction_count_or_None)"""
     try:
-        p = subprocess.run(["java", "-jar", jar, "nc", "ic", str(asm)],
+        p = subprocess.run(["java", "-jar", jar, "nc", "ic", "ae1", "se1", str(asm)],
                            capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return False, "TIMEOUT (infinite loop?)", None
     except FileNotFoundError:
         sys.exit("java not found -- install a JRE or use --no-mars")
     blob = p.stdout + "\n" + p.stderr
-    m = IC_RE.search(blob)
-    ic = int(m.group(1)) if m else None
-    out = "\n".join(l for l in p.stdout.splitlines() if not IC_RE.search(l)).strip()
-    if MARS_ERR_RE.search(blob):
-        return False, blob.strip(), ic
-    return True, out, ic
+    if p.returncode != 0 or MARS_ERR_RE.search(blob):
+        return False, blob.strip(), None
+    lines = p.stdout.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    match = IC_RE.fullmatch(lines.pop()) if lines else None
+    if match is None:
+        return False, "MARS did not return an instruction count:\n" + blob.strip(), None
+    while lines and not lines[-1].strip():
+        lines.pop()
+    # Do not mistake a printed integer (e.g. 35) for the instruction count.
+    return True, "\n".join(lines), int(match.group(1))
 
 
 def pct(base, val):
@@ -76,6 +90,8 @@ def main():
     ap.add_argument("--no-all", action="store_true", help="skip the combined `all` row")
     ap.add_argument("--timeout", type=int, default=20)
     a = ap.parse_args()
+    if not a.no_mars and not Path(a.mars).is_file():
+        ap.error(f"MARS jar not found: {a.mars}")
 
     registry = discover()
     flags = a.flags.split(",") if a.flags else sorted(f for f, c in registry.items() if not c.internal)
@@ -86,14 +102,16 @@ def main():
     samples = sorted(Path(a.samples).glob("sample*.txt"))
     if a.sample:
         samples = [s for s in samples if s.stem == a.sample]
+    if not samples:
+        ap.error("No matching sample files found")
 
     rows, failed = [], False
     for src in samples:
         base_lines = base_out = base_ic = None
         for cfg in configs:
             asm = out_dir / (f"{src.stem}_output.asm" if cfg == "none" else f"{src.stem}_output_{cfg}.asm")
-            rc, err = compile_to(src, asm, cfg)
-            row = dict(sample=src.stem, config=cfg, lines="", red_pct="", mars_ic="", ic_red_pct="", status="")
+            rc, err, stats = compile_to(src, asm, cfg)
+            row = dict(sample=src.stem, config=cfg, lines="", red_pct="", mars_ic="", ic_red_pct="", status="", pass_stats=json.dumps(stats, sort_keys=True))
             if rc != 0:
                 row["status"] = "COMPILE_ERROR"
                 print(f"[{src.stem}/{cfg}] {err}")
@@ -112,6 +130,8 @@ def main():
                 if not ok:
                     print(f"[{src.stem}/none] MARS failed:\n{output}")
                     failed = True
+                    rows.append(row)
+                    break
             else:
                 row["red_pct"] = pct(base_lines, lines)
                 if ic is not None and base_ic:
@@ -131,18 +151,18 @@ def main():
 
     # error-case samples
     for src in sorted(Path(a.samples).glob("err_*.txt")):
-        rc, err = compile_to(src, out_dir / "err.asm", "none")
+        rc, err, _ = compile_to(src, out_dir / "err.asm", "none")
         good = rc == 1 and re.search(r":\d+:|line \d+", err)
         print(f"[{src.stem}] {'PASS' if good else 'FAIL'}  -> {err or '(no error reported)'}")
         failed |= not good
 
-    cols = ["sample", "config", "lines", "red_pct", "mars_ic", "ic_red_pct", "status"]
+    cols = ["sample", "config", "lines", "red_pct", "mars_ic", "ic_red_pct", "status", "pass_stats"]
     with open(out_dir / "results.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         w.writerows(rows)
-    md = ["| Sample | Config | Instr. in .asm | Reduction % | MARS executed | Exec. reduction % | Status |",
-          "|---|---|---|---|---|---|---|"]
+    md = ["| Sample | Config | Instr. in .asm | Reduction % | MARS executed | Exec. reduction % | Status | Pass counters |",
+          "|---|---|---|---|---|---|---|---|"]
     md += ["| " + " | ".join(str(r[c]) for c in cols) + " |" for r in rows]
     (out_dir / "results.md").write_text("\n".join(md) + "\n")
 
