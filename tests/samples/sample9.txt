@@ -1,0 +1,5 @@
+int x = 5;
+int y;
+y = x * x + x;
+y = x * x + x + x;
+print(y);
