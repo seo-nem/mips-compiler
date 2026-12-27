@@ -1,0 +1,23 @@
+int helper(int v) {
+    return v + 1;
+}
+int waste = 42;
+int n = 2;
+while (n > 0) {
+    print(n);
+    n = n - 1;
+}
+while (n > 0) {
+    print(100);
+}
+int y = helper(5);
+int x = 1;
+print(x);
+x = 2;
+print(x);
+int z = 10;
+z = 20;
+if (z == 20) {
+    z = 30;
+}
+print(z);
