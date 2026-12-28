@@ -145,7 +145,20 @@ class CodeGenerator:
             self.release(r)
             return res
         if isinstance(e, Ternary):
-            raise NotImplementedError("TODO(M4): ternary  (use gen_cond with an else-label)")
+            else_label = self.new_label("else")
+            end_label = self.new_label("end")
+            self.gen_cond(e.cond, else_label)
+            res = self.alloc()
+            val = self.gen_expr(e.then_expr)
+            self.emit(f"move {res}, {val}")
+            self.release(val)
+            self.emit(f"j {end_label}")
+            self.label(else_label)
+            val = self.gen_expr(e.else_expr)
+            self.emit(f"move {res}, {val}")
+            self.release(val)
+            self.label(end_label)
+            return res
         if isinstance(e, Call):
             raise NotImplementedError("TODO(M5): function call (args, jal, result in $v0)")
         raise CompileError(f"cannot generate code for {type(e).__name__}", getattr(e, "line", 0))
@@ -196,13 +209,41 @@ class CodeGenerator:
         self.release(r)
 
     def stmt_If(self, s: If):
-        raise NotImplementedError("TODO(M4): if/else  (gen_cond -> else label; j end)")
+        else_label = self.new_label("else")
+        end_label = self.new_label("end")
+        self.gen_cond(s.cond, else_label)
+        for child in s.then_body:
+            self.stmt(child)
+        self.emit(f"j {end_label}")
+        self.label(else_label)
+        for child in s.else_body:
+            self.stmt(child)
+        self.label(end_label)
 
     def stmt_While(self, s: While):
-        raise NotImplementedError("TODO(M4): while")
+        top_label = self.new_label("while")
+        end_label = self.new_label("endwhile")
+        self.label(top_label)
+        self.gen_cond(s.cond, end_label)
+        for child in s.body:
+            self.stmt(child)
+        self.emit(f"j {top_label}")
+        self.label(end_label)
 
     def stmt_For(self, s: For):
-        raise NotImplementedError("TODO(M4): for")
+        top_label = self.new_label("for")
+        end_label = self.new_label("endfor")
+        if s.init is not None:
+            self.stmt(s.init)
+        self.label(top_label)
+        if s.cond is not None:
+            self.gen_cond(s.cond, end_label)
+        for child in s.body:
+            self.stmt(child)
+        if s.step is not None:
+            self.stmt(s.step)
+        self.emit(f"j {top_label}")
+        self.label(end_label)
 
     def stmt_Return(self, s: Return):
         raise NotImplementedError("TODO(M5): return (value -> $v0, jr $ra)")
