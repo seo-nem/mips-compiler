@@ -1,0 +1,12 @@
+int pick(int n) {
+    if (n > 0) {
+        return n * 2;
+        print(111);
+    }
+    return 0;
+    print(222);
+}
+int r = pick(4);
+print(r);
+int s = pick(0);
+print(s);
